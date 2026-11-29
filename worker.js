@@ -97,7 +97,8 @@ async function sessionOf(env, request, kind) {
 }
 
 function statusOf(user, now) {
-  const trialEnd = user.created_at + TRIAL_MS;
+  if (user.email_verified === 0) return { status: 'unverified', trialEnd: 0, subEnd: 0, accessUntil: 0, now };
+  const trialEnd = user.created_at + TRIAL_MS + (user.bonus_ms || 0);
   const subEnd = user.sub_end || 0;
   const accessUntil = Math.max(trialEnd, subEnd);
   let status = 'expired';
@@ -107,11 +108,18 @@ function statusOf(user, now) {
   return { status, trialEnd, subEnd, accessUntil: user.suspended ? 0 : accessUntil, now };
 }
 
+async function showControlLink(env) {
+  try {
+    const row = await env.DB.prepare("SELECT v FROM site_settings WHERE k = 'show_control'").first();
+    return !row || row.v !== '0';
+  } catch (e) { return true; }
+}
+
 async function publicInfo(env) {
   const methods = await env.DB.prepare('SELECT id, name, number, note FROM payment_methods WHERE active = 1 ORDER BY sort, id').all();
   const contacts = await env.DB.prepare('SELECT id, label, number FROM contact_numbers WHERE active = 1 ORDER BY sort, id').all();
   const plans = await env.DB.prepare('SELECT id, name, days, price FROM plans WHERE active = 1 ORDER BY sort, days').all();
-  return { methods: methods.results, contacts: contacts.results, plans: plans.results };
+  return { methods: methods.results, contacts: contacts.results, plans: plans.results, showControl: await showControlLink(env) };
 }
 
 function validEmail(email) {
@@ -374,6 +382,185 @@ async function handleAiImage(env, request, user) {
   return new Response(bytes, { headers: { 'content-type': 'image/png', 'cache-control': 'no-store', 'x-images-left': String(Math.max(0, AI_IMAGE_DAILY - used - 1)), 'access-control-expose-headers': 'x-images-left' } });
 }
 
+
+// ---------- email verification (code sent through a Google Apps Script relay) ----------
+const DISPOSABLE = ['mailinator.com', 'tempmail.com', '10minutemail.com', 'guerrillamail.com', 'yopmail.com', 'trashmail.com', 'getnada.com', 'sharklasers.com', 'dispostable.com', 'maildrop.cc', 'temp-mail.org', 'throwawaymail.com'];
+const CODE_TTL = 10 * 60000;
+const CODE_RESEND_MS = 60000;
+const CODE_MAX_TRIES = 5;
+const CODE_PER_HOUR = 5;
+
+function verifyOn(env) { return !!(env.MAIL_RELAY_URL && env.MAIL_RELAY_SECRET); }
+
+function newCode() {
+  const a = new Uint32Array(1);
+  crypto.getRandomValues(a);
+  return String(100000 + (a[0] % 900000));
+}
+
+async function relaySend(env, to, code) {
+  const ctl = new AbortController();
+  const timer = setTimeout(() => ctl.abort(), 12000);
+  try {
+    const res = await fetch(env.MAIL_RELAY_URL, {
+      method: 'POST',
+      headers: { 'content-type': 'text/plain;charset=utf-8' },
+      body: JSON.stringify({ secret: env.MAIL_RELAY_SECRET, to, code }),
+      redirect: 'follow',
+      signal: ctl.signal,
+    });
+    const out = await res.json();
+    if (out && out.ok) return { ok: true };
+    if (out && out.error === 'quota') return { ok: false, code: 'quota', error: 'إرسال الأكواد وصل للحد النهاردة. جربي بكرة أو تواصلي معانا' };
+    return { ok: false, code: 'relay', error: 'مقدرناش نبعت الكود دلوقتي. جربي تاني بعد شوية' };
+  } catch (e) {
+    return { ok: false, code: 'relay', error: 'مقدرناش نبعت الكود دلوقتي. جربي تاني بعد شوية' };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function sendVerifyCode(env, userId, email) {
+  const now = Date.now();
+  const row = await env.DB.prepare('SELECT * FROM email_codes WHERE user_id = ?').bind(userId).first();
+  if (row && now - row.last_sent < CODE_RESEND_MS) {
+    return { ok: false, code: 'wait', error: 'استني دقيقة قبل ما تطلبي كود جديد', wait: Math.ceil((CODE_RESEND_MS - (now - row.last_sent)) / 1000) };
+  }
+  let sends = 1;
+  let windowStart = now;
+  if (row && now - row.window_start < 3600000) {
+    if (row.sends >= CODE_PER_HOUR) return { ok: false, code: 'too_many', error: 'بعتنا كودات كتير. جربي بعد ساعة' };
+    sends = row.sends + 1;
+    windowStart = row.window_start;
+  }
+  const code = newCode();
+  const sent = await relaySend(env, email, code);
+  if (!sent.ok) return sent;
+  await env.DB.prepare('INSERT OR REPLACE INTO email_codes (user_id, code_hash, expires, attempts, last_sent, sends, window_start) VALUES (?, ?, ?, 0, ?, ?, ?)')
+    .bind(userId, await sha256(userId + ':' + code), now + CODE_TTL, now, sends, windowStart).run();
+  return { ok: true };
+}
+
+// runs once, right after a user verifies the email: credits the referrer (if any)
+const REF_HOURS_PER_INVITE = 2; // hours the code owner gets per credited invite
+const REF_MAX_INVITES = 5; // lifetime max credited invites per user
+const REF_BONUS_MS = REF_HOURS_PER_INVITE * 3600000;
+const REF_CAP_MS = REF_HOURS_PER_INVITE * REF_MAX_INVITES * 3600000;
+const REF_ALPHABET = 'ABCDEFGHJKMNPQRSTUVWXYZ23456789';
+
+function newRefCode() {
+  const a = new Uint8Array(8);
+  crypto.getRandomValues(a);
+  return Array.from(a, (n) => REF_ALPHABET[n % REF_ALPHABET.length]).join('');
+}
+
+async function ensureRefCode(env, user) {
+  if (user.ref_code) return user.ref_code;
+  for (let i = 0; i < 5; i++) {
+    const code = newRefCode();
+    try {
+      await env.DB.prepare('UPDATE users SET ref_code = ? WHERE id = ? AND ref_code IS NULL').bind(code, user.id).run();
+      const row = await env.DB.prepare('SELECT ref_code FROM users WHERE id = ?').bind(user.id).first();
+      if (row && row.ref_code) return row.ref_code;
+    } catch (e) { /* code collision, try another */ }
+  }
+  return '';
+}
+
+async function afterVerified(env, user) {
+  try {
+    const me = await env.DB.prepare('SELECT id, referred_by FROM users WHERE id = ?').bind(user.id).first();
+    if (!me || !me.referred_by || me.referred_by === me.id) return;
+    const done = await env.DB.prepare('SELECT id FROM referrals WHERE referred_id = ?').bind(me.id).first();
+    if (done) return;
+    const ref = await env.DB.prepare('SELECT id, bonus_ms, suspended FROM users WHERE id = ?').bind(me.referred_by).first();
+    if (!ref || ref.suspended) return;
+    if ((ref.bonus_ms || 0) >= REF_CAP_MS) return;
+    const total = await env.DB.prepare('SELECT COUNT(*) AS n FROM referrals WHERE referrer_id = ?').bind(ref.id).first();
+    if (total.n >= REF_MAX_INVITES) return;
+    await env.DB.batch([
+      env.DB.prepare('INSERT INTO referrals (referrer_id, referred_id, credited_at) VALUES (?, ?, ?)').bind(ref.id, me.id, Date.now()),
+      env.DB.prepare('UPDATE users SET bonus_ms = MIN(?, COALESCE(bonus_ms, 0) + ?) WHERE id = ?').bind(REF_CAP_MS, REF_BONUS_MS, ref.id),
+    ]);
+  } catch (e) { /* never block verification because of a referral problem */ }
+}
+
+async function markVerified(env, userId) {
+  const now = Date.now();
+  await env.DB.batch([
+    env.DB.prepare('UPDATE users SET email_verified = 1, created_at = ? WHERE id = ?').bind(now, userId),
+    env.DB.prepare('DELETE FROM email_codes WHERE user_id = ?').bind(userId),
+  ]);
+  await afterVerified(env, { id: userId });
+}
+
+async function handleVerify(env, request, path, user) {
+  if (user.email_verified !== 0) return json({ ok: true, already: true, me: statusOf(user, Date.now()), email: user.email });
+  if (path === '/api/verify/resend') {
+    const out = await sendVerifyCode(env, user.id, user.email);
+    return out.ok ? json({ ok: true }) : fail(out.code === 'wait' ? 429 : 502, out.code, out.error);
+  }
+  const data = await body(request);
+  const code = String(data.code || '').replace(/\D/g, '');
+  const row = await env.DB.prepare('SELECT * FROM email_codes WHERE user_id = ?').bind(user.id).first();
+  if (!row || row.expires < Date.now()) return fail(400, 'expired', 'الكود انتهى. اطلبي كود جديد');
+  if (row.attempts >= CODE_MAX_TRIES) return fail(429, 'locked', 'جربتي كتير. اطلبي كود جديد');
+  if (code.length !== 6 || (await sha256(user.id + ':' + code)) !== row.code_hash) {
+    await env.DB.prepare('UPDATE email_codes SET attempts = attempts + 1 WHERE user_id = ?').bind(user.id).run();
+    return fail(400, 'bad_code', 'الكود غلط');
+  }
+  await markVerified(env, user.id);
+  const fresh = await env.DB.prepare('SELECT * FROM users WHERE id = ?').bind(user.id).first();
+  return json({ ok: true, email: fresh.email, me: statusOf(fresh, Date.now()) });
+}
+
+// ---------- messages (admin <-> users) ----------
+const MSG_MAX = 1000;
+const MSG_PER_HOUR = 5;
+
+async function unreadFor(env, user, status) {
+  const own = await env.DB.prepare('SELECT COUNT(*) AS n FROM messages WHERE user_id = ? AND from_admin = 1 AND read_at IS NULL').bind(user.id).first();
+  const bc = await env.DB.prepare(
+    "SELECT COUNT(*) AS n FROM messages m WHERE m.user_id IS NULL AND m.created_at >= ? AND m.audience IN ('all', ?) AND NOT EXISTS (SELECT 1 FROM message_reads r WHERE r.message_id = m.id AND r.user_id = ?)"
+  ).bind(user.created_at, status, user.id).first();
+  return (own ? own.n : 0) + (bc ? bc.n : 0);
+}
+
+async function handleUserMessages(env, request, path, user) {
+  const method = request.method;
+  const status = statusOf(user, Date.now()).status;
+  if (status === 'unverified') return fail(403, 'unverified', 'أكدي الإيميل الأول');
+  if (path === '/api/messages' && method === 'GET') {
+    const own = await env.DB.prepare('SELECT id, from_admin, body, created_at, read_at FROM messages WHERE user_id = ? ORDER BY id DESC LIMIT 100').bind(user.id).all();
+    const bc = await env.DB.prepare(
+      "SELECT m.id, m.body, m.created_at, (SELECT COUNT(*) FROM message_reads r WHERE r.message_id = m.id AND r.user_id = ?) AS seen FROM messages m WHERE m.user_id IS NULL AND m.created_at >= ? AND m.audience IN ('all', ?) ORDER BY m.id DESC LIMIT 30"
+    ).bind(user.id, user.created_at, status).all();
+    const list = [];
+    own.results.forEach((r) => list.push({ key: 'u' + r.id, kind: r.from_admin ? 'admin' : 'me', body: r.body, at: r.created_at, unread: r.from_admin && !r.read_at ? 1 : 0 }));
+    bc.results.forEach((r) => list.push({ key: 'b' + r.id, kind: 'broadcast', body: r.body, at: r.created_at, unread: r.seen ? 0 : 1 }));
+    list.sort((a, b) => a.at - b.at);
+    return json({ ok: true, messages: list });
+  }
+  if (path === '/api/messages/read' && method === 'POST') {
+    const now = Date.now();
+    await env.DB.prepare('UPDATE messages SET read_at = ? WHERE user_id = ? AND from_admin = 1 AND read_at IS NULL').bind(now, user.id).run();
+    await env.DB.prepare(
+      "INSERT OR IGNORE INTO message_reads (user_id, message_id) SELECT ?, m.id FROM messages m WHERE m.user_id IS NULL AND m.created_at >= ? AND m.audience IN ('all', ?)"
+    ).bind(user.id, user.created_at, status).run();
+    return json({ ok: true });
+  }
+  if (path === '/api/messages' && method === 'POST') {
+    const data = await body(request);
+    const text = clean(data.body, MSG_MAX);
+    if (!text) return fail(400, 'empty', 'اكتبي الرسالة الأول');
+    const recent = await env.DB.prepare('SELECT COUNT(*) AS n FROM messages WHERE user_id = ? AND from_admin = 0 AND created_at > ?').bind(user.id, Date.now() - 3600000).first();
+    if (recent.n >= MSG_PER_HOUR) return fail(429, 'slow_down', 'بعتي رسائل كتير. استني شوية وجربي تاني');
+    await env.DB.prepare('INSERT INTO messages (user_id, from_admin, body, created_at) VALUES (?, 0, ?, ?)').bind(user.id, text, Date.now()).run();
+    return json({ ok: true });
+  }
+  return null;
+}
+
 async function handleUser(env, request, path, ip) {
   const method = request.method;
 
@@ -389,17 +576,44 @@ async function handleUser(env, request, path, ip) {
     if (password.length < 6 || password.length > 100) return fail(400, 'bad_password', 'الباسورد لازم يكون 6 حروف على الأقل');
     const key = 'signup:' + ip;
     if (await throttled(env, key)) return fail(429, 'slow_down', 'محاولات كتير. جربي كمان شوية');
-    const exists = await env.DB.prepare('SELECT id FROM users WHERE email = ?').bind(email).first();
-    if (exists) return fail(409, 'exists', 'الإيميل ده مسجل قبل كده. سجلي دخول');
+    const exists = await env.DB.prepare(verifyOn(env) ? 'SELECT id, email_verified FROM users WHERE email = ?' : 'SELECT id FROM users WHERE email = ?').bind(email).first();
+    if (exists && !(verifyOn(env) && exists.email_verified === 0)) return fail(409, 'exists', 'الإيميل ده مسجل قبل كده. سجلي دخول');
     await noteFailure(env, key);
     const now = Date.now();
     const hash = await hashPassword(password);
-    const res = await env.DB.prepare('INSERT INTO users (email, pass, created_at, sub_end, suspended) VALUES (?, ?, ?, 0, 0)')
-      .bind(email, hash, now).run();
-    const id = res.meta.last_row_id;
+    if (!verifyOn(env)) {
+      const res = await env.DB.prepare('INSERT INTO users (email, pass, created_at, sub_end, suspended) VALUES (?, ?, ?, 0, 0)')
+        .bind(email, hash, now).run();
+      const id = res.meta.last_row_id;
+      const token = await createSession(env, 'user', id);
+      const user = { id, email, created_at: now, sub_end: 0, suspended: 0 };
+      return json({ ok: true, token, email, me: statusOf(user, now) });
+    }
+    // verification is on: the account stays locked until the emailed code is entered
+    if (DISPOSABLE.includes(email.split('@')[1])) return fail(400, 'disposable', 'استخدمي إيميل حقيقي من فضلك');
+    let referredBy = null;
+    const refCode = clean(data.ref, 20).toUpperCase();
+    if (refCode) {
+      const refUser = await env.DB.prepare('SELECT id FROM users WHERE ref_code = ?').bind(refCode).first();
+      if (refUser) referredBy = refUser.id;
+    }
+    await env.DB.batch([
+      env.DB.prepare('DELETE FROM email_codes WHERE user_id IN (SELECT id FROM users WHERE email_verified = 0 AND created_at < ?)').bind(now - 2 * DAY),
+      env.DB.prepare('DELETE FROM users WHERE email_verified = 0 AND created_at < ?').bind(now - 2 * DAY),
+    ]);
+    let id;
+    if (exists) {
+      id = exists.id;
+      await env.DB.prepare('UPDATE users SET pass = ?, referred_by = ? WHERE id = ?').bind(hash, referredBy, id).run();
+    } else {
+      const res = await env.DB.prepare('INSERT INTO users (email, pass, created_at, sub_end, suspended, email_verified, referred_by) VALUES (?, ?, ?, 0, 0, 0, ?)')
+        .bind(email, hash, now, referredBy).run();
+      id = res.meta.last_row_id;
+    }
     const token = await createSession(env, 'user', id);
-    const user = { id, email, created_at: now, sub_end: 0, suspended: 0 };
-    return json({ ok: true, token, email, me: statusOf(user, now) });
+    const sent = await sendVerifyCode(env, id, email);
+    const user = { id, email, created_at: now, sub_end: 0, suspended: 0, email_verified: 0 };
+    return json({ ok: true, token, email, me: statusOf(user, now), sent: sent.ok, sendError: sent.ok ? '' : sent.error });
   }
 
   if (path === '/api/login' && method === 'POST') {
@@ -430,7 +644,28 @@ async function handleUser(env, request, path, ip) {
 
   if (path === '/api/me' && method === 'GET') {
     const pending = await env.DB.prepare("SELECT id FROM requests WHERE user_id = ? AND status = 'pending'").bind(user.id).first();
-    return json({ ok: true, email: user.email, pending: !!pending, me: statusOf(user, Date.now()) });
+    const me = statusOf(user, Date.now());
+    let unread = 0;
+    try { unread = await unreadFor(env, user, me.status); } catch (e) { unread = 0; }
+    return json({ ok: true, email: user.email, pending: !!pending, me, unread });
+  }
+
+  if (path === '/api/verify' || path === '/api/verify/resend') {
+    if (method !== 'POST') return fail(405, 'method', 'غير مسموح');
+    return handleVerify(env, request, path, user);
+  }
+
+  if (path === '/api/referral' && method === 'GET') {
+    if (!verifyOn(env) || user.email_verified === 0) return fail(403, 'unverified', 'الدعوات بتشتغل بعد تأكيد الإيميل');
+    const code = await ensureRefCode(env, user);
+    const fresh = await env.DB.prepare('SELECT bonus_ms FROM users WHERE id = ?').bind(user.id).first();
+    const n = await env.DB.prepare('SELECT COUNT(*) AS n FROM referrals WHERE referrer_id = ?').bind(user.id).first();
+    return json({ ok: true, code, bonusHours: Math.round(((fresh && fresh.bonus_ms) || 0) / 3600000), capHours: REF_CAP_MS / 3600000, perInvite: REF_HOURS_PER_INVITE, maxInvites: REF_MAX_INVITES, count: n.n });
+  }
+
+  if (path === '/api/messages' || path === '/api/messages/read') {
+    const out = await handleUserMessages(env, request, path, user);
+    if (out) return out;
   }
 
   if (path === '/api/pay-request' && method === 'POST') {
@@ -547,13 +782,89 @@ async function handleAdmin(env, request, path, ip) {
     const requests = await db.prepare(
       "SELECT r.id, r.plan_name, r.days, r.price, r.method, r.payer, r.contact, r.reference, r.created_at, u.email FROM requests r JOIN users u ON u.id = r.user_id WHERE r.status = 'pending' ORDER BY r.id DESC LIMIT 100"
     ).all();
-    const users = await db.prepare('SELECT id, email, created_at, sub_end, suspended FROM users ORDER BY id DESC LIMIT 300').all();
+    const users = await db.prepare('SELECT id, email, created_at, sub_end, suspended' + (verifyOn(env) ? ', email_verified, bonus_ms' : '') + ' FROM users ORDER BY id DESC LIMIT 300').all();
     const list = users.results.map((u) => Object.assign({}, u, { status: statusOf(u, now).status }));
     const methods = await db.prepare('SELECT * FROM payment_methods ORDER BY sort, id').all();
     const contacts = await db.prepare('SELECT * FROM contact_numbers ORDER BY sort, id').all();
     const plans = await db.prepare('SELECT * FROM plans ORDER BY sort, days').all();
     const covers = await db.prepare('SELECT * FROM covers ORDER BY sort, id').all();
-    return json({ ok: true, now, requests: requests.results, users: list, methods: methods.results, contacts: contacts.results, plans: plans.results, covers: covers.results });
+    let unreadMsgs = 0;
+    try { unreadMsgs = (await db.prepare('SELECT COUNT(*) AS n FROM messages WHERE user_id IS NOT NULL AND from_admin = 0 AND read_at IS NULL').first()).n; } catch (e) { unreadMsgs = 0; }
+    return json({ ok: true, now, unreadMsgs, requests: requests.results, users: list, methods: methods.results, contacts: contacts.results, plans: plans.results, covers: covers.results, showControl: await showControlLink(env) });
+  }
+
+  if (path === '/api/admin/control-link' && method === 'POST') {
+    const data = await body(request);
+    const v = data.show ? '1' : '0';
+    try {
+      await db.prepare("INSERT INTO site_settings (k, v) VALUES ('show_control', ?) ON CONFLICT(k) DO UPDATE SET v = excluded.v").bind(v).run();
+    } catch (e) { return fail(500, 'no_table', 'شغلي ملف glority-sql-6 الأول'); }
+    return json({ ok: true, show: v === '1' });
+  }
+
+  if (path === '/api/admin/extend-all' && method === 'POST') {
+    const data = await body(request);
+    const days = parseInt(data.days, 10);
+    if (!(days > 0) || days > 365) return fail(400, 'bad_days', 'اكتبي عدد أيام من 1 لـ 365');
+    const audience = ['all', 'active', 'trial', 'expired'].includes(data.audience) ? data.audience : 'all';
+    const now = Date.now();
+    const filters = {
+      all: '',
+      active: ' AND sub_end > ?1',
+      trial: ' AND sub_end <= ?1 AND created_at + ?3 > ?1',
+      expired: ' AND sub_end <= ?1 AND created_at + ?3 <= ?1',
+    };
+    const where = 'suspended = 0 AND ?2 > 0 AND ?3 > 0' + (verifyOn(env) ? ' AND email_verified = 1' : '') + filters[audience];
+    const cnt = await db.prepare('SELECT COUNT(*) AS n FROM users WHERE ' + where).bind(now, days * DAY, TRIAL_MS).first();
+    if (data.preview) return json({ ok: true, count: cnt.n });
+    await db.prepare(
+      'UPDATE users SET sub_end = CASE WHEN sub_end > ?1 THEN sub_end + ?2 WHEN created_at + ?3 > ?1 THEN created_at + ?3 + ?2 ELSE ?1 + ?2 END WHERE ' + where
+    ).bind(now, days * DAY, TRIAL_MS).run();
+    return json({ ok: true, count: cnt.n });
+  }
+
+  if (path === '/api/admin/messages' && method === 'GET') {
+    const threads = await db.prepare(
+      "SELECT m.user_id, u.email, MAX(m.created_at) AS last_at, SUM(CASE WHEN m.from_admin = 0 AND m.read_at IS NULL THEN 1 ELSE 0 END) AS unread FROM messages m JOIN users u ON u.id = m.user_id WHERE m.user_id IS NOT NULL GROUP BY m.user_id ORDER BY unread DESC, last_at DESC LIMIT 100"
+    ).all();
+    const bc = await db.prepare('SELECT id, audience, body, created_at FROM messages WHERE user_id IS NULL ORDER BY id DESC LIMIT 20').all();
+    return json({ ok: true, threads: threads.results, broadcasts: bc.results });
+  }
+
+  let mm = path.match(/^\/api\/admin\/messages\/(\d+)$/);
+  if (mm && (method === 'GET' || method === 'POST')) {
+    const uid = parseInt(mm[1], 10);
+    const u = await db.prepare('SELECT id, email FROM users WHERE id = ?').bind(uid).first();
+    if (!u) return fail(404, 'none', 'المستخدم مش موجود');
+    if (method === 'POST') {
+      const data = await body(request);
+      const text = clean(data.body, MSG_MAX);
+      if (!text) return fail(400, 'empty', 'اكتبي الرسالة الأول');
+      await db.prepare('INSERT INTO messages (user_id, from_admin, body, created_at) VALUES (?, 1, ?, ?)').bind(uid, text, Date.now()).run();
+    } else {
+      await db.prepare('UPDATE messages SET read_at = ? WHERE user_id = ? AND from_admin = 0 AND read_at IS NULL').bind(Date.now(), uid).run();
+    }
+    const rows = await db.prepare('SELECT id, from_admin, body, created_at, read_at FROM messages WHERE user_id = ? ORDER BY id DESC LIMIT 100').bind(uid).all();
+    return json({ ok: true, email: u.email, messages: rows.results.reverse() });
+  }
+
+  if (path === '/api/admin/broadcast' && method === 'POST') {
+    const data = await body(request);
+    const text = clean(data.body, MSG_MAX);
+    const audience = ['all', 'active', 'trial', 'expired'].includes(data.audience) ? data.audience : 'all';
+    if (!text) return fail(400, 'empty', 'اكتبي الرسالة الأول');
+    await db.prepare('INSERT INTO messages (user_id, from_admin, audience, body, created_at) VALUES (NULL, 1, ?, ?, ?)').bind(audience, text, Date.now()).run();
+    return json({ ok: true });
+  }
+
+  if (path === '/api/admin/broadcast/delete' && method === 'POST') {
+    const data = await body(request);
+    const id = parseInt(data.id, 10);
+    await db.batch([
+      db.prepare('DELETE FROM message_reads WHERE message_id = ?').bind(id),
+      db.prepare('DELETE FROM messages WHERE id = ? AND user_id IS NULL').bind(id),
+    ]);
+    return json({ ok: true });
   }
 
   let m = path.match(/^\/api\/admin\/request\/(\d+)\/(approve|reject)$/);
@@ -573,13 +884,13 @@ async function handleAdmin(env, request, path, ip) {
     const user = await db.prepare('SELECT sub_end FROM users WHERE id = ?').bind(req.user_id).first();
     const base = Math.max(now, user ? user.sub_end : 0);
     await db.batch([
-      db.prepare('UPDATE users SET sub_end = ? WHERE id = ?').bind(base + days * DAY, req.user_id),
+      db.prepare('UPDATE users SET sub_end = ?, suspended = 0 WHERE id = ?').bind(base + days * DAY, req.user_id),
       db.prepare("UPDATE requests SET status = 'approved', decided_at = ?, days = ? WHERE id = ?").bind(now, days, id),
     ]);
     return json({ ok: true });
   }
 
-  m = path.match(/^\/api\/admin\/user\/(\d+)\/(extend|suspend|unsuspend|delete)$/);
+  m = path.match(/^\/api\/admin\/user\/(\d+)\/(extend|suspend|unsuspend|delete|verify|clear-bonus)$/);
   if (m && method === 'POST') {
     const id = parseInt(m[1], 10);
     const user = await db.prepare('SELECT * FROM users WHERE id = ?').bind(id).first();
@@ -590,13 +901,19 @@ async function handleAdmin(env, request, path, ip) {
       if (!(days > 0) || days > 3660) return fail(400, 'bad_days', 'اكتبي عدد أيام صحيح');
       const base = Math.max(Date.now(), user.sub_end || 0);
       await db.prepare('UPDATE users SET sub_end = ? WHERE id = ?').bind(base + days * DAY, id).run();
+    } else if (m[2] === 'clear-bonus') {
+      await db.prepare('UPDATE users SET bonus_ms = 0 WHERE id = ?').bind(id).run();
+    } else if (m[2] === 'verify') {
+      if (user.email_verified === 0) await markVerified(env, id);
     } else if (m[2] === 'suspend' || m[2] === 'unsuspend') {
       await db.prepare('UPDATE users SET suspended = ? WHERE id = ?').bind(m[2] === 'suspend' ? 1 : 0, id).run();
-      if (m[2] === 'suspend') await db.prepare("DELETE FROM sessions WHERE kind = 'user' AND ref_id = ?").bind(id).run();
     } else {
       await db.batch([
         db.prepare("DELETE FROM sessions WHERE kind = 'user' AND ref_id = ?").bind(id),
         db.prepare('DELETE FROM requests WHERE user_id = ?').bind(id),
+        db.prepare('DELETE FROM referrals WHERE referrer_id = ? OR referred_id = ?').bind(id, id),
+        db.prepare('DELETE FROM messages WHERE user_id = ?').bind(id),
+        db.prepare('DELETE FROM message_reads WHERE user_id = ?').bind(id),
         db.prepare('DELETE FROM users WHERE id = ?').bind(id),
       ]);
     }
@@ -661,6 +978,11 @@ export default {
       if (path.startsWith('/api/admin/')) return await handleAdmin(env, request, path, ip);
       return await handleUser(env, request, path, ip);
     } catch (e) {
+      const msg = String((e && e.message) || e);
+      if (/no such (table|column)/i.test(msg)) {
+        if (/messag|broadcast/i.test(path + msg)) return fail(500, 'need_sql', 'الرسائل محتاجة تشغيل ملف glority-sql-4 في D1 (Console). شغليه وجربي تاني');
+        return fail(500, 'need_sql', 'قاعدة البيانات محتاجة تحديث. شغلي ملفات glority-sql-4 ثم 5 ثم 6 في D1 (Console)');
+      }
       return fail(500, 'server', 'حصل خطأ في السيرفر. جربي تاني');
     }
   },
