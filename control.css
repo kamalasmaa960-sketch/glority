@@ -1,0 +1,29 @@
+@font-face{font-family:Cairo;src:url(Cairo.ttf)}
+*{box-sizing:border-box}
+body{margin:0;font-family:Cairo,system-ui,sans-serif;background:#f4f1fb;color:#2a2340;direction:rtl}
+#app{max-width:900px;margin:0 auto;padding:12px}
+h1{font-size:20px;color:#5b3fa3;margin:8px 0}
+h2{font-size:16px;margin:14px 0 6px;color:#5b3fa3}
+.card{background:#fff;border-radius:14px;box-shadow:0 4px 20px rgba(60,40,120,.1);padding:14px;margin:10px 0}
+.top{display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap}
+.tabs{display:flex;gap:6px;flex-wrap:wrap;margin:10px 0}
+.tabs button{flex:1;min-width:90px;background:#ece6f7;color:#5b3fa3}
+.tabs button.on{background:#7c5cbf;color:#fff}
+button{font:inherit;font-weight:700;cursor:pointer;border:0;border-radius:10px;padding:10px 14px;background:#7c5cbf;color:#fff}
+button.ghost{background:#ece6f7;color:#5b3fa3}
+button.red{background:#b3261e}
+button.green{background:#1b6e3a}
+button.sm{padding:6px 10px;font-size:13px}
+input,select{font:inherit;padding:10px;border:1px solid #cfc6e6;border-radius:10px;width:100%;background:#fff}
+label{display:block;font-size:13px;font-weight:700;margin:8px 0 3px}
+.row{display:flex;gap:6px;flex-wrap:wrap;align-items:center;margin:6px 0}
+.row>*{flex:1;min-width:110px}
+.row>button{flex:0 0 auto}
+.item{border:1px solid #e3dcf3;border-radius:10px;padding:10px;margin:8px 0}
+.item.off{opacity:.55}
+.muted{color:#6c6486;font-size:13px}
+.err{color:#b3261e;font-size:13px;min-height:18px}
+.badge{display:inline-block;padding:2px 8px;border-radius:10px;font-size:12px;font-weight:700;background:#ece6f7}
+.badge.trial{background:#fff3cd}.badge.active{background:#d6f5e0}.badge.expired{background:#f6d6d3}.badge.suspended{background:#ddd}
+#toast{position:fixed;bottom:16px;left:50%;transform:translateX(-50%);background:#2a2340;color:#fff;padding:10px 16px;border-radius:20px;display:none;z-index:9}
+img.cv{width:60px;height:80px;object-fit:cover;border-radius:6px;background:#eee}
