@@ -1,0 +1,4 @@
+ALTER TABLE users ADD COLUMN trial_ms INTEGER;
+CREATE TABLE IF NOT EXISTS device_claims (device_id TEXT PRIMARY KEY, first_user_id INTEGER NOT NULL, created_at INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS device_seen (device_id TEXT NOT NULL, user_id INTEGER NOT NULL, first_seen INTEGER NOT NULL, last_seen INTEGER NOT NULL, PRIMARY KEY (device_id, user_id));
+CREATE INDEX IF NOT EXISTS idx_device_seen_user ON device_seen (user_id);
