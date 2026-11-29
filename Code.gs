@@ -21,6 +21,10 @@ function doPost(e) {
   }
 }
 
+function doGet() {
+  return out({ ok: true, hello: 'relay is up' });
+}
+
 function out(o) {
   return ContentService.createTextOutput(JSON.stringify(o)).setMimeType(ContentService.MimeType.JSON);
 }
