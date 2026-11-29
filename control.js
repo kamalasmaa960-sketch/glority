@@ -145,7 +145,7 @@ const views = {
     if (openThread) return threadView(body, openThread);
     body.innerHTML = '<div class="card muted">جاري التحميل...</div>';
     const res = await api('/api/admin/messages');
-    if (!res.ok) { body.innerHTML = '<div class="card muted">حصل خطأ</div>'; return; }
+    if (!res.ok) { body.innerHTML = '<div class="card" style="color:#b3261e">' + esc(res.error || 'حصل خطأ') + '</div>'; return; }
     const names = { all: 'الكل', active: 'المشتركين', trial: 'التجربة', expired: 'المنتهي اشتراكهم' };
     body.innerHTML = `<div class="card"><h2>رسالة لمجموعة</h2>
       <label>تروح لـ</label><select id="aud"><option value="all">كل المستخدمين</option><option value="active">المشتركين</option><option value="trial">اللي في الفترة التجريبية</option><option value="expired">اللي خلص اشتراكهم</option></select>
