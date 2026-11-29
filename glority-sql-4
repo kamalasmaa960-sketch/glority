@@ -1,0 +1,3 @@
+CREATE TABLE IF NOT EXISTS messages (id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER, from_admin INTEGER NOT NULL DEFAULT 0, audience TEXT, body TEXT NOT NULL, created_at INTEGER NOT NULL, read_at INTEGER);
+CREATE TABLE IF NOT EXISTS message_reads (user_id INTEGER NOT NULL, message_id INTEGER NOT NULL, PRIMARY KEY (user_id, message_id));
+CREATE INDEX IF NOT EXISTS idx_messages_user ON messages (user_id, id);

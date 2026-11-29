@@ -1,5 +1,5 @@
 // sw.js — caches the app shell so Glority works offline after the first load.
-const CACHE = 'glority-v1';
+const CACHE = 'glority-v3';
 const SHELL = [
   './',
   'editor',
@@ -16,6 +16,7 @@ const SHELL = [
   'editor.js',
   'insert-tools.js',
   'ai-tools.js',
+  'icons.js',
   'tex-svg.js',
   'fabric.min.js',
   'jspdf.umd.min.js',
