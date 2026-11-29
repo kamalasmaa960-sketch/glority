@@ -12,7 +12,7 @@
   "d1_databases": [
     {
       "binding": "DB",
-      "database_name": "glority",
+      "database_name": "glority-db",
       "database_id": "63bcacd2-227d-4469-8069-178cb816ad47"
     }
   ]
