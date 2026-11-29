@@ -170,11 +170,23 @@ const views = {
     body.innerHTML = `<div class="card"><h2>رابط الكنترول في أسفل الموقع</h2>
       <p class="muted">الرابط الصغير ده بيظهر لأي زائر (سواء مسجل دخول أو لا). الدخول للكنترول لسه بباسورد. إخفاء الرابط مش حماية، هو بس بيخفي الزرار.</p>
       <label><input type="checkbox" id="slink" style="width:auto" ${data.showControl === false ? '' : 'checked'}> إظهار الرابط</label></div>
+      <div class="card"><h2>اختبار إرسال كود الإيميل</h2>
+      <p class="muted">بيبعت رسالة تجربة ويقولك بالظبط لو في مشكلة في الربط مع Apps Script.</p>
+      <label>إيميل للتجربة</label><input id="mt" type="email" dir="ltr">
+      <div id="mr" style="margin-top:8px;line-height:1.7"></div><button id="mgo" style="margin-top:8px">ابعتي تجربة</button></div>
       <div class="card"><h2>تغيير الباسورد واسم المستخدم</h2><div class="card"><h2>تغيير الباسورد واسم المستخدم</h2>
       <label>الباسورد الحالي</label><input id="c" type="password" autocomplete="current-password" dir="ltr">
       <label>اسم المستخدم (سيبيه فاضي لو مش هتغيريه)</label><input id="n" autocomplete="username" dir="ltr">
       <label>الباسورد الجديد (10 حروف على الأقل)</label><input id="x" type="password" autocomplete="new-password" dir="ltr">
       <div class="err" id="e"></div><button id="save" style="margin-top:8px">حفظ</button></div>`;
+    document.getElementById('mgo').onclick = async () => {
+      const out = document.getElementById('mr');
+      out.style.color = '';
+      out.textContent = 'جاري الإرسال...';
+      const r = await api('/api/admin/mail-test', { email: document.getElementById('mt').value.trim() });
+      out.style.color = r.ok ? '#1b6e3a' : '#b3261e';
+      out.textContent = r.ok ? r.message : (r.error || 'حصل خطأ');
+    };
     document.getElementById('slink').onchange = async (e) => {
       const r = await api('/api/admin/control-link', { show: e.target.checked });
       if (!r.ok) { toast(r.error || 'حصل خطأ'); e.target.checked = !e.target.checked; return; }
