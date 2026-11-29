@@ -398,6 +398,15 @@ function newCode() {
   return String(100000 + (a[0] % 900000));
 }
 
+const RELAY_FRIENDLY = 'مقدرناش نبعت الكود دلوقتي. جربي تاني بعد شوية';
+
+function relayUrlProblem(url) {
+  if (!/^https:\/\/script\.google\.com\/macros\/s\/[^/]+\/exec$/.test(url)) {
+    return 'شكل الرابط مش مظبوط. لازم يبدأ بـ https://script.google.com/macros/s/ وينتهي بـ /exec (رابط Web app من Deploy)';
+  }
+  return '';
+}
+
 async function relaySend(env, to, code) {
   const ctl = new AbortController();
   const timer = setTimeout(() => ctl.abort(), 12000);
@@ -409,12 +418,16 @@ async function relaySend(env, to, code) {
       redirect: 'follow',
       signal: ctl.signal,
     });
-    const out = await res.json();
-    if (out && out.ok) return { ok: true };
-    if (out && out.error === 'quota') return { ok: false, code: 'quota', error: 'إرسال الأكواد وصل للحد النهاردة. جربي بكرة أو تواصلي معانا' };
-    return { ok: false, code: 'relay', error: 'مقدرناش نبعت الكود دلوقتي. جربي تاني بعد شوية' };
+    let out = null;
+    try { out = await res.json(); } catch (e) { out = null; }
+    if (!out) return { ok: false, code: 'relay', error: RELAY_FRIENDLY, why: 'جوجل رجعت صفحة مش متوقعة (HTTP ' + res.status + '). غالبًا النشر مش "Anyone"، أو محتاج Deploy > Manage deployments > تعديل > New version بعد أي تعديل، أو الرابط غلط' };
+    if (out.ok) return { ok: true };
+    if (out.error === 'quota') return { ok: false, code: 'quota', error: 'إرسال الأكواد وصل للحد النهاردة. جربي بكرة أو تواصلي معانا', why: 'حد جوجل اليومي خلص' };
+    if (out.error === 'auth') return { ok: false, code: 'relay', error: RELAY_FRIENDLY, why: 'السر مش متطابق: MAIL_RELAY_SECRET في Cloudflare لازم يكون نفس النص اللي في SECRET في الكود' };
+    if (out.error === 'bad') return { ok: false, code: 'relay', error: RELAY_FRIENDLY, why: 'الإيميل أو الكود مش مقبولين عند السكريبت' };
+    return { ok: false, code: 'relay', error: RELAY_FRIENDLY, why: 'السكريبت رجع خطأ. افتحي Apps Script > Executions وشوفي الخطأ (غالبًا مفيش صلاحية إرسال: شغلي authorize تاني)' };
   } catch (e) {
-    return { ok: false, code: 'relay', error: 'مقدرناش نبعت الكود دلوقتي. جربي تاني بعد شوية' };
+    return { ok: false, code: 'relay', error: RELAY_FRIENDLY, why: 'السيرفر معرفش يوصل للرابط (' + (e && e.name === 'AbortError' ? 'اتأخر أكتر من 12 ثانية' : 'اتصال فاشل') + '). راجعي إن MAIL_RELAY_URL هو رابط /exec الصح' };
   } finally {
     clearTimeout(timer);
   }
@@ -791,6 +804,19 @@ async function handleAdmin(env, request, path, ip) {
     let unreadMsgs = 0;
     try { unreadMsgs = (await db.prepare('SELECT COUNT(*) AS n FROM messages WHERE user_id IS NOT NULL AND from_admin = 0 AND read_at IS NULL').first()).n; } catch (e) { unreadMsgs = 0; }
     return json({ ok: true, now, unreadMsgs, requests: requests.results, users: list, methods: methods.results, contacts: contacts.results, plans: plans.results, covers: covers.results, showControl: await showControlLink(env) });
+  }
+
+  if (path === '/api/admin/mail-test' && method === 'POST') {
+    const data = await body(request);
+    const to = clean(data.email, 120).toLowerCase();
+    if (!validEmail(to)) return fail(400, 'bad_email', 'اكتبي إيميل مظبوط');
+    if (!env.MAIL_RELAY_URL || !env.MAIL_RELAY_SECRET) {
+      return json({ ok: false, error: 'السيرفر مش شايف ' + (!env.MAIL_RELAY_URL ? 'MAIL_RELAY_URL' : '') + (!env.MAIL_RELAY_URL && !env.MAIL_RELAY_SECRET ? ' و ' : '') + (!env.MAIL_RELAY_SECRET ? 'MAIL_RELAY_SECRET' : '') + '. ضيفيهم كـ Secret في Cloudflare ثم اضغطي Deploy' });
+    }
+    const bad = relayUrlProblem(env.MAIL_RELAY_URL);
+    if (bad) return json({ ok: false, error: bad });
+    const r = await relaySend(env, to, '123456');
+    return json(r.ok ? { ok: true, message: 'اتبعت بنجاح. شوفي الإيميل (وSpam). الكود في الرسالة 123456 للتجربة بس.' } : { ok: false, error: r.why || r.error });
   }
 
   if (path === '/api/admin/control-link' && method === 'POST') {
